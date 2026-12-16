@@ -74,12 +74,25 @@ pub async fn claim_next_job(pool: &PgPool) -> Result<Option<BackfillJob>, Triden
 }
 
 /// Mark a claimed job `done` (issue #216).
+///
+/// Backfilled ledgers are usually below `contract_stats_rollup`'s high-water
+/// mark, which the incremental refresh never revisits, so this also asks for a
+/// recount of that network (issue #791).
 pub async fn complete_job(pool: &PgPool, id: Uuid) -> Result<(), TridentError> {
-    sqlx::query("UPDATE backfill_jobs SET status = 'done', completed_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| TridentError::storage(anyhow::Error::new(e).context("complete_job")))?;
+    sqlx::query(
+        r#"
+        WITH done AS (
+            UPDATE backfill_jobs SET status = 'done', completed_at = NOW()
+            WHERE id = $1
+            RETURNING network
+        )
+        SELECT request_contract_stats_reconcile(network) FROM done
+        "#,
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|e| TridentError::storage(anyhow::Error::new(e).context("complete_job")))?;
     Ok(())
 }
 

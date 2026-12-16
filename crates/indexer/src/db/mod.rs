@@ -1227,6 +1227,18 @@ pub async fn handle_reorg_rollback(
             TridentError::storage(anyhow::Error::new(e).context("reorg delete soroban_events"))
         })?;
 
+    // Rows already counted in contract_stats_rollup may just have been deleted,
+    // and their replacements will land below its high-water mark (issue #791).
+    sqlx::query("SELECT request_contract_stats_reconcile($1)")
+        .bind(network)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            TridentError::storage(
+                anyhow::Error::new(e).context("reorg request_contract_stats_reconcile"),
+            )
+        })?;
+
     // Delete ledger metadata
     sqlx::query("DELETE FROM ledger_metadata WHERE ledger_sequence >= $1")
         .bind(seq_i64)
@@ -1594,13 +1606,26 @@ pub async fn get_alert_state(
         alert_fired: row.1,
         rpc_degraded_fired: false,
         rpc_degraded_last_alert_at: None,
-        // Not persisted, same as rpc_degraded_* above (issue #605): re-derived
-        // fresh from soroban_events_default_partition_status every poll cycle
-        // by the caller, via default_partition_row_count, rather than round
-        // tripping through system_state.
+        // Not persisted, same as rpc_degraded_* above (issue #605): the alert
+        // monitor keeps these in memory between evaluations.
         default_partition_fired: false,
         default_partition_last_alert_at: None,
     })
+}
+
+/// When the last successful poll for `network` finished, or `None` if there
+/// has not been one. Lets the alert monitor estimate the chain tip before the
+/// RPC has answered in this process (issue #786).
+pub async fn get_last_poll_at(
+    pool: &PgPool,
+    network: &str,
+) -> Result<Option<DateTime<Utc>>, TridentError> {
+    sqlx::query_scalar("SELECT last_poll_at FROM system_state WHERE key = $1")
+        .bind(cursor_key(network))
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map_err(|e| TridentError::storage(anyhow::Error::new(e).context("get_last_poll_at")))
 }
 
 /// Persist alert state back to system_state after an alerting evaluation for

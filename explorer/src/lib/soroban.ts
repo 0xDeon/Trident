@@ -2,8 +2,10 @@ import type { Network } from './types';
 
 const TESTNET_RPC =
   import.meta.env.TRIDENT_TESTNET_SOROBAN_RPC_URL ?? 'https://soroban-testnet.stellar.org';
-const MAINNET_RPC =
-  import.meta.env.TRIDENT_MAINNET_SOROBAN_RPC_URL ?? 'https://mainnet.sorobanrpc.com';
+// No default (issue #785): a production build without it fails in
+// integrations/require-mainnet-rpc.mjs. In dev it may be unset, in which case
+// mainnet probes are inconclusive.
+const MAINNET_RPC: string | undefined = import.meta.env.TRIDENT_MAINNET_SOROBAN_RPC_URL;
 
 const PROBE_TIMEOUT_MS = 2500;
 // How many recent ledgers to scan for on-chain events when deciding whether a
@@ -28,7 +30,9 @@ interface ProbeCacheEntry {
 const probeCache = new Map<string, ProbeCacheEntry>();
 
 function rpcUrl(network: Network): string {
-  return network === 'mainnet' ? MAINNET_RPC : TESTNET_RPC;
+  const url = network === 'mainnet' ? MAINNET_RPC : TESTNET_RPC;
+  if (!url) throw new Error(`no Soroban RPC URL configured for ${network}`);
+  return url;
 }
 
 interface RpcError extends Error {

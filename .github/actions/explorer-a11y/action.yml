@@ -35,6 +35,7 @@ runs:
       env:
         TRIDENT_TESTNET_API_URL: https://api.testnet.trident.dev
         TRIDENT_MAINNET_API_URL: https://api.mainnet.trident.dev
+        TRIDENT_MAINNET_SOROBAN_RPC_URL: https://mainnet-rpc.invalid
         EXPLORER_API_KEY: ci-smoke-test-key
         PORT: "4321"
       run: |
