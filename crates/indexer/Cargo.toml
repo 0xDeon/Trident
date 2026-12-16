@@ -42,7 +42,7 @@ redis = { version = "0.24", features = ["tokio-comp"] }
 stellar-xdr = { version = "26.0.1", features = ["curr"] }
 
 # Strkey encoding for contract and account addresses
-stellar-strkey = "0.0.16"
+stellar-strkey = "1.0.1"
 
 # Base64 decoding for XDR payloads
 base64 = "0.22"
