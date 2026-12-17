@@ -11,7 +11,10 @@ profile, which doesn't belong alongside the indexer/API services.
 
 ## Prerequisites
 
-- [stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli) (`stellar --version`)
+- [stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
+  **v30.0.0 or newer** (`stellar --version`). The contracts use soroban-sdk 30,
+  which refuses a WASM build driven by an older CLI or by plain `cargo build`;
+  build with `stellar contract build` (what `./scripts/build.sh` runs).
 - Rust with a wasm target the installed CLI/toolchain supports
   (`wasm32-unknown-unknown` or `wasm32v1-none` — `stellar contract build`
   picks the right one automatically)

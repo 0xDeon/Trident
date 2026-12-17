@@ -6,7 +6,7 @@ members = ["counter", "escrow", "nft", "token"]
 # The block was missing, so those three could not load as workspace members
 # at all — which is why only `token` was listed and built (issue #371).
 [workspace.dependencies]
-soroban-sdk = "26.1.0"
+soroban-sdk = "30.0.0"
 
 # Deliberately not a member of the root workspace (root Cargo.toml): Soroban
 # contracts build for wasm32-unknown-unknown with #![no_std] and their own

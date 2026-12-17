@@ -99,7 +99,8 @@ same job:
   runs of both jobs reuse it, rather than each job maintaining its own
   separate, job-scoped cache as before.
 - `contracts` (`ci.yml`) and `e2e-contract-events` (`integration.yml`) both
-  compile the `token` contract to `wasm32v1-none` with the shared
+  compile the `token` contract to `wasm32v1-none` (via `stellar contract
+  build`, which soroban-sdk 30 requires) with the shared
   `contracts-wasm` cache key. They are separate workflows and run in parallel,
   so the sharing is cross-run: once either has populated the key, the other
   reuses the compiled objects instead of rebuilding the crate.

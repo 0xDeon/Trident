@@ -26,7 +26,7 @@
 #   - A local Soroban network reachable at LOCAL_RPC_URL (e.g. the
 #     `stellar/quickstart` container the CI job starts)
 #   - contracts/target/wasm32v1-none/release/token.wasm built
-#     (`cargo build --release --target wasm32v1-none -p token` in contracts/)
+#     (`stellar contract build --package trident-reference-token` in contracts/)
 #
 # Usage:
 #   LOCAL_RPC_URL=http://localhost:8000/rpc \
@@ -70,7 +70,7 @@ if ! command -v stellar >/dev/null 2>&1; then
 fi
 if [ ! -f "$WASM_PATH" ]; then
   echo "Token contract wasm not found at $WASM_PATH — build it first:" >&2
-  echo "  (cd contracts && cargo build --release --target wasm32v1-none -p token)" >&2
+  echo "  (cd contracts && stellar contract build --package trident-reference-token)" >&2
   exit 1
 fi
 

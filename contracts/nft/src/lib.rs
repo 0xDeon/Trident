@@ -5,7 +5,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env,
 };
 
 #[derive(Clone)]
@@ -20,6 +20,31 @@ enum DataKey {
 #[repr(u32)]
 pub enum NftError {
     NotOwner = 1,
+}
+
+// Events are declared with #[contractevent] because soroban-sdk 30 deprecates
+// `env.events().publish`. The prefix topic and data format of each one
+// reproduce exactly what the previous tuple-based `publish` call emitted, so
+// the on-chain event layout (and anything indexing it) is unchanged.
+
+/// Topics `["mint", to]`, data: the token id.
+#[contractevent(topics = ["mint"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Mint {
+    #[topic]
+    pub to: Address,
+    pub token_id: u32,
+}
+
+/// Topics `["transfer", from, to]`, data: the token id.
+#[contractevent(topics = ["transfer"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub token_id: u32,
 }
 
 #[contract]
@@ -37,7 +62,7 @@ impl Nft {
             .persistent()
             .set(&DataKey::Owner(token_id), &to);
 
-        env.events().publish((symbol_short!("mint"), to), token_id);
+        Mint { to, token_id }.publish(&env);
         token_id
     }
 
@@ -65,8 +90,7 @@ impl Nft {
             .persistent()
             .set(&DataKey::Owner(token_id), &to);
 
-        env.events()
-            .publish((symbol_short!("transfer"), from, to), token_id);
+        Transfer { from, to, token_id }.publish(&env);
         Ok(())
     }
 }
@@ -107,5 +131,45 @@ mod test {
         let token_id = client.mint(&alice);
         let result = client.try_transfer(&mallory, &bob, &token_id);
         assert!(result.is_err());
+    }
+
+    // Expected events are built in the old `publish(topics, data)` tuple form,
+    // so the #[contractevent] migration cannot change the emitted layout.
+    #[test]
+    fn mint_and_transfer_event_layout_is_unchanged() {
+        use soroban_sdk::{symbol_short, testutils::Events as _, vec, IntoVal};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(Nft, ());
+        let client = NftClient::new(&env, &contract_id);
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+
+        let token_id = client.mint(&alice);
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id),
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (symbol_short!("mint"), alice.clone()).into_val(&env),
+                    token_id.into_val(&env),
+                ),
+            ]
+        );
+
+        client.transfer(&alice, &bob, &token_id);
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id),
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (symbol_short!("transfer"), alice, bob).into_val(&env),
+                    token_id.into_val(&env),
+                ),
+            ]
+        );
     }
 }
