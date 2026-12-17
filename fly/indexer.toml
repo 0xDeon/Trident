@@ -22,28 +22,25 @@ primary_region = "iad"
 # Optional (defaults to "testnet" if unset — crates/indexer/src/config.rs):
 # NETWORK
 
-# No public HTTP — indexer is a worker process. Both the Prometheus listener
-# and the health/readiness listener are reachable only on the private 6PN
-# network. Fly's top-level [checks] section (rather than a [[services]] http
-# check) is used because it does not require a services.ports entry, i.e. it
-# does not force the port to be publicly routable.
-[[services]]
-  protocol      = "tcp"
-  internal_port = 9090
-
-  [[services.ports]]
-    port = 9090
-
-  [[services.tcp_checks]]
-    interval     = "15s"
-    timeout      = "2s"
-    grace_period = "30s"
+# Internal only (issue #778) — the indexer is a worker process. Both the
+# Prometheus listener and the health/readiness listener are reachable only on
+# the private 6PN network. Do not add [[services]] or [http_service] here:
+# either one makes Fly's edge proxy listen publicly. The top-level [checks]
+# section below health-checks the machine without exposing any port.
+# Enforced by scripts/check-fly-internal-services.py in CI.
 
 # Readiness check: verifies the process is alive AND that it can reach both
 # Postgres and Redis (crates/indexer/src/health.rs readyz() runs `SELECT 1`
 # and a Redis PING). A bare TCP check on METRICS_PORT only proves the process
 # has a socket open, not that it is actually able to do its job.
 [checks]
+  [checks.metrics]
+    type         = "tcp"
+    port         = 9090
+    interval     = "15s"
+    timeout      = "2s"
+    grace_period = "30s"
+
   [checks.readiness]
     type         = "http"
     port         = 8080

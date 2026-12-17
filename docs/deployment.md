@@ -707,6 +707,23 @@ Services communicate over Fly's private 6PN network:
 - Go API → gRPC API at `trident-grpc-api.internal:50051`
 - Indexer → database and Redis directly (no external exposure needed)
 
+Only `trident-api` is public. `fly/grpc-api.toml` and `fly/indexer.toml` must not
+declare `[[services]]` or `[http_service]`: either block makes Fly's edge proxy
+accept public connections, and the gRPC API has no authentication, rate limiting
+or network isolation of its own (issue #778). They use top-level `[checks]` for
+health checks instead. `scripts/check-fly-internal-services.py` enforces this in CI.
+
+Removing the block from the config does not release addresses an earlier deploy
+allocated. If either app was deployed before this change, redeploy it, then
+release its public IPs and confirm the ports are closed from outside Fly:
+
+```bash
+fly ips list -a trident-grpc-api             # repeat for trident-indexer
+fly ips release <address> -a trident-grpc-api
+nc -vz -w 5 trident-grpc-api.fly.dev 50051   # must fail
+nc -vz -w 5 trident-indexer.fly.dev 9090     # must fail
+```
+
 ### First-time setup
 
 #### 1. Create the Fly apps
@@ -850,7 +867,7 @@ Each `fly/*.toml` also pins a starting VM size under `[[vm]]` and
 | App | VM size (`fly/*.toml`) | `min_machines_running` |
 |---|---|---|
 | `trident-api` | `shared-cpu-1x` / 512mb | 1 (always at least one machine up) |
-| `trident-grpc-api` | `shared-cpu-1x` / 256mb | not set (services block has no `http_service`; Fly autostarts on demand) |
+| `trident-grpc-api` | `shared-cpu-1x` / 256mb | not set — internal only, no Fly service; the machine stays up and is never auto-stopped |
 | `trident-indexer` | `shared-cpu-1x` / 512mb | not set — this is a worker, not scaled to zero on request traffic |
 
 Adjust the `[[vm]]` block or pass `fly scale vm <size> -a <app>` for a one-off
@@ -885,7 +902,7 @@ sandbox with no Fly account). Where a live token is not available, at minimum
 confirm the TOML itself is well-formed, e.g.:
 
 ```bash
-python3 -c "import tomllib; tomllib.load(open('fly/api.toml','rb'))"
+python3 scripts/check-fly-internal-services.py
 ```
 
 Note: `fly/*.toml` are saved with a UTF-8 BOM; strip it first if your TOML

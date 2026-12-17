@@ -9,8 +9,12 @@
 //!   warnings, no HTTP client allocated.
 //! - **Cooldown**: alerts fire at most once per `ALERT_COOLDOWN_MINUTES`.
 //!   Without this, every 6-second poll cycle would flood Slack.
-//! - **Best-effort**: a failed webhook delivery logs a warning but never
-//!   aborts the poll cycle or affects cursor advancement.
+//! - **Independent of polling** (issue #786): [`monitor`] evaluates on its own
+//!   timer, so alerts still fire while the RPC is down or the circuit breaker
+//!   is open, and delivers from a bounded queue, so a slow endpoint never
+//!   delays ingestion.
+//! - **Best-effort**: a failed webhook delivery logs a warning and leaves the
+//!   alert state unchanged, so the next evaluation tries again.
 //! - **One retry on network error**: a 4xx means our payload is malformed;
 //!   retrying won't help. A network error is transient and worth one retry.
 //! - **Pluggable sinks**: generic webhook, Slack (blocks/attachments),
@@ -19,6 +23,8 @@
 //!   sinks or the same sink with formatted payloads.
 
 #![allow(dead_code)] // Slack/PagerDuty sinks and Severity::Info are configured but not yet wired into the Alerter constructor.
+pub mod monitor;
+
 use chrono::Utc;
 use reqwest::Client;
 use serde::Serialize;
@@ -50,7 +56,12 @@ impl Severity {
 /// State passed into every alerting check.
 pub struct AlertContext {
     pub last_ledger_indexed: u64,
-    pub chain_tip_ledger: u64,
+    /// `None` when no tip has ever been observed or estimated; the lag alert
+    /// is then neither fired nor resolved.
+    pub chain_tip_ledger: Option<u64>,
+    /// How long ago the RPC last reported a tip. `chain_tip_ledger` is
+    /// extrapolated from that observation, so this says how far to trust it.
+    pub chain_tip_age: Duration,
     pub lag_threshold: u64,
     pub network: String,
     /// Whether all RPC endpoints are critically degraded (score < 20).
@@ -65,6 +76,9 @@ pub struct AlertContext {
     /// itself page anyone, only be logged.
     pub default_partition_row_count: Option<i64>,
 }
+
+/// A chain tip older than this is called out as estimated in the alert text.
+const STALE_TIP_AFTER: Duration = Duration::from_secs(60);
 
 /// Persistent alert state read from / written to `system_state`.
 #[derive(Debug, Default)]
@@ -125,6 +139,70 @@ pub(crate) struct DefaultPartitionPayload {
     timestamp: String,
     message: String,
     text: String,
+}
+
+/// The independent alert conditions. At most one notification per kind is
+/// queued or being delivered at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    Lag,
+    RpcDegraded,
+    DefaultPartition,
+}
+
+/// A webhook that should be sent, as decided by [`Alerter::plan`].
+#[derive(Debug)]
+pub(crate) enum Notification {
+    Lag(WebhookPayload),
+    LagResolved(RecoveryPayload),
+    RpcDegraded(RpcDegradedPayload),
+    RpcRecovered(RpcDegradedPayload),
+    DefaultPartition(DefaultPartitionPayload),
+    DefaultPartitionCleared(DefaultPartitionPayload),
+}
+
+impl Notification {
+    pub(crate) fn kind(&self) -> AlertKind {
+        match self {
+            Self::Lag(_) | Self::LagResolved(_) => AlertKind::Lag,
+            Self::RpcDegraded(_) | Self::RpcRecovered(_) => AlertKind::RpcDegraded,
+            Self::DefaultPartition(_) | Self::DefaultPartitionCleared(_) => {
+                AlertKind::DefaultPartition
+            }
+        }
+    }
+
+    /// Record a successful delivery. Only called once a sink accepted the
+    /// webhook, so a failed one is planned again on the next evaluation.
+    pub(crate) fn mark_delivered(&self, state: &mut AlertState) {
+        let now = Some(Utc::now());
+        match self {
+            Self::Lag(_) => {
+                state.alert_fired = true;
+                state.last_alert_at = now;
+            }
+            Self::LagResolved(_) => {
+                state.alert_fired = false;
+                state.last_alert_at = None;
+            }
+            Self::RpcDegraded(_) => {
+                state.rpc_degraded_fired = true;
+                state.rpc_degraded_last_alert_at = now;
+            }
+            Self::RpcRecovered(_) => {
+                state.rpc_degraded_fired = false;
+                state.rpc_degraded_last_alert_at = None;
+            }
+            Self::DefaultPartition(_) => {
+                state.default_partition_fired = true;
+                state.default_partition_last_alert_at = now;
+            }
+            Self::DefaultPartitionCleared(_) => {
+                state.default_partition_fired = false;
+                state.default_partition_last_alert_at = None;
+            }
+        }
+    }
 }
 
 /// Pluggable alert sink abstraction. Each implementation knows how to format
@@ -570,51 +648,85 @@ impl Alerter {
         !self.sinks.is_empty()
     }
 
-    /// Evaluate lag and fire / resolve alerts as needed.
-    ///
-    /// This is called after every successful poll cycle. It reads the current
-    /// alert state, decides whether to fire or resolve, and returns the
-    /// (possibly mutated) state for the caller to persist.
-    ///
-    /// Never returns an error — failures are logged at WARN level so the poll
-    /// cycle is never affected.
-    pub async fn evaluate(&self, ctx: &AlertContext, state: &mut AlertState) {
+    /// Decide which webhooks should be sent for the current conditions and
+    /// alert state. Does no I/O: [`monitor`] queues the result for
+    /// [`deliver`](Self::deliver) and updates the state once it succeeds.
+    pub(crate) fn plan(&self, ctx: &AlertContext, state: &AlertState) -> Vec<Notification> {
         if !self.is_enabled() {
-            return;
+            return Vec::new();
         }
 
-        let lag = ctx.chain_tip_ledger.saturating_sub(ctx.last_ledger_indexed);
+        let lag = ctx.chain_tip_ledger.and_then(|tip| {
+            let lag = tip.saturating_sub(ctx.last_ledger_indexed);
+            if lag > ctx.lag_threshold {
+                self.maybe_fire_alert(ctx, state, tip, lag)
+            } else {
+                self.maybe_resolve(state, lag)
+            }
+        });
 
-        if lag > ctx.lag_threshold {
-            self.maybe_fire_alert(ctx, state, lag).await;
+        let rpc = if ctx.rpc_all_degraded {
+            self.maybe_fire_rpc_degraded(ctx, state)
         } else {
-            self.maybe_resolve(ctx, state, lag).await;
-        }
+            self.maybe_resolve_rpc_degraded(ctx, state)
+        };
 
-        // Check for RPC all-degraded condition
-        if ctx.rpc_all_degraded {
-            self.maybe_fire_rpc_degraded(ctx, state).await;
-        } else {
-            self.maybe_resolve_rpc_degraded(ctx, state).await;
-        }
-
-        // Check for rows in soroban_events_default (issue #605). A failed
-        // check (None) is treated as "no rows" for alerting purposes — see
+        // Rows in soroban_events_default (issue #605). A failed check (None)
+        // is treated as "no rows" for alerting purposes — see
         // AlertContext::default_partition_row_count's doc comment — the
         // failure itself is logged by the caller that ran the query, not
         // re-logged here.
-        match ctx.default_partition_row_count {
-            Some(count) if count > 0 => {
-                self.maybe_fire_default_partition(ctx, state, count).await;
-            }
-            _ => {
-                self.maybe_resolve_default_partition(ctx, state).await;
+        let partition = match ctx.default_partition_row_count {
+            Some(count) if count > 0 => self.maybe_fire_default_partition(ctx, state, count),
+            _ => self.maybe_resolve_default_partition(ctx, state),
+        };
+
+        [lag, rpc, partition].into_iter().flatten().collect()
+    }
+
+    /// Post one notification to every sink. Returns `true` if any accepted it.
+    /// Failures are logged, never returned.
+    pub(crate) async fn deliver(&self, notification: &Notification) -> bool {
+        let Some(client) = &self.http else {
+            return false;
+        };
+        let mut posted_any = false;
+        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
+            posted_any |= match notification {
+                Notification::Lag(p) => sink.post(client, url, p).await,
+                Notification::LagResolved(p) => sink.post_recovery(client, url, p).await,
+                Notification::RpcDegraded(p) | Notification::RpcRecovered(p) => {
+                    sink.post_rpc_degraded(client, url, p).await
+                }
+                Notification::DefaultPartition(p) | Notification::DefaultPartitionCleared(p) => {
+                    sink.post_default_partition(client, url, p).await
+                }
+            };
+        }
+        if posted_any {
+            tracing::info!(kind = ?notification.kind(), "Alert webhook delivered");
+        }
+        posted_any
+    }
+
+    /// Plan, deliver and record in one step, without the monitor's queue.
+    #[cfg(test)]
+    async fn evaluate(&self, ctx: &AlertContext, state: &mut AlertState) {
+        for notification in self.plan(ctx, state) {
+            if self.deliver(&notification).await {
+                notification.mark_delivered(state);
             }
         }
     }
 
     /// Fire an alert if outside the cooldown window.
-    async fn maybe_fire_alert(&self, ctx: &AlertContext, state: &mut AlertState, lag: u64) {
+    fn maybe_fire_alert(
+        &self,
+        ctx: &AlertContext,
+        state: &AlertState,
+        chain_tip: u64,
+        lag: u64,
+    ) -> Option<Notification> {
         let now = Utc::now();
 
         // Cooldown check: suppress if we fired recently.
@@ -626,7 +738,7 @@ impl Alerter {
                     cooldown_remaining_secs = (self.cooldown - elapsed).as_secs(),
                     "Alert suppressed by cooldown"
                 );
-                return;
+                return None;
             }
         }
 
@@ -637,10 +749,16 @@ impl Alerter {
             Severity::Warning
         };
 
-        let message = format!(
+        let mut message = format!(
             "Trident indexer is {} ledgers behind chain tip on {} (threshold: {})",
             lag, ctx.network, ctx.lag_threshold
         );
+        if ctx.chain_tip_age > STALE_TIP_AFTER {
+            message.push_str(&format!(
+                ". The chain tip is estimated: the RPC last reported one {}s ago",
+                ctx.chain_tip_age.as_secs()
+            ));
+        }
 
         let payload = WebhookPayload {
             alert: "indexer_lag",
@@ -649,35 +767,20 @@ impl Alerter {
             network: ctx.network.clone(),
             lag_ledgers: lag,
             last_indexed_ledger: ctx.last_ledger_indexed,
-            chain_tip_ledger: ctx.chain_tip_ledger,
+            chain_tip_ledger: chain_tip,
             lag_threshold: ctx.lag_threshold,
             timestamp: timestamp.clone(),
             message: message.clone(),
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.last_alert_at = Some(now);
-            state.alert_fired = true;
-            tracing::info!(lag, ?severity, "Alert webhook fired");
-        }
+        Some(Notification::Lag(payload))
     }
 
     /// Send a recovery webhook if we previously fired an alert.
-    async fn maybe_resolve(&self, ctx: &AlertContext, state: &mut AlertState, lag: u64) {
+    fn maybe_resolve(&self, state: &AlertState, lag: u64) -> Option<Notification> {
         if !state.alert_fired {
-            return;
+            return None;
         }
 
         let timestamp = Utc::now().to_rfc3339();
@@ -691,26 +794,15 @@ impl Alerter {
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post_recovery(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.alert_fired = false;
-            state.last_alert_at = None;
-            tracing::info!(lag, network = %ctx.network, "Recovery webhook fired");
-        }
+        Some(Notification::LagResolved(payload))
     }
 
     /// Fire an RPC all-degraded alert if outside the cooldown window.
-    async fn maybe_fire_rpc_degraded(&self, ctx: &AlertContext, state: &mut AlertState) {
+    fn maybe_fire_rpc_degraded(
+        &self,
+        ctx: &AlertContext,
+        state: &AlertState,
+    ) -> Option<Notification> {
         let now = Utc::now();
 
         // Cooldown check: suppress if we fired recently.
@@ -721,7 +813,7 @@ impl Alerter {
                     cooldown_remaining_secs = (self.cooldown - elapsed).as_secs(),
                     "RPC degraded alert suppressed by cooldown"
                 );
-                return;
+                return None;
             }
         }
 
@@ -741,28 +833,17 @@ impl Alerter {
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post_rpc_degraded(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.rpc_degraded_last_alert_at = Some(now);
-            state.rpc_degraded_fired = true;
-            tracing::info!(network = %ctx.network, "RPC all-degraded alert webhook fired");
-        }
+        Some(Notification::RpcDegraded(payload))
     }
 
     /// Send an RPC degraded recovery webhook if we previously fired an alert.
-    async fn maybe_resolve_rpc_degraded(&self, ctx: &AlertContext, state: &mut AlertState) {
+    fn maybe_resolve_rpc_degraded(
+        &self,
+        ctx: &AlertContext,
+        state: &AlertState,
+    ) -> Option<Notification> {
         if !state.rpc_degraded_fired {
-            return;
+            return None;
         }
 
         let timestamp = Utc::now().to_rfc3339();
@@ -778,34 +859,19 @@ impl Alerter {
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post_rpc_degraded(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.rpc_degraded_fired = false;
-            state.rpc_degraded_last_alert_at = None;
-            tracing::info!(network = %ctx.network, "RPC degraded recovery webhook fired");
-        }
+        Some(Notification::RpcRecovered(payload))
     }
 
     /// Fire a DEFAULT-partition-occupied alert if outside the cooldown window
     /// (issue #605). `row_count` is always > 0 here — the caller only reaches
     /// this branch when `ctx.default_partition_row_count` is `Some(n)` with
     /// `n > 0`.
-    async fn maybe_fire_default_partition(
+    fn maybe_fire_default_partition(
         &self,
         ctx: &AlertContext,
-        state: &mut AlertState,
+        state: &AlertState,
         row_count: i64,
-    ) {
+    ) -> Option<Notification> {
         let now = Utc::now();
 
         if let Some(last) = state.default_partition_last_alert_at {
@@ -816,7 +882,7 @@ impl Alerter {
                     cooldown_remaining_secs = (self.cooldown - elapsed).as_secs(),
                     "DEFAULT-partition alert suppressed by cooldown"
                 );
-                return;
+                return None;
             }
         }
 
@@ -840,29 +906,18 @@ impl Alerter {
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post_default_partition(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.default_partition_last_alert_at = Some(now);
-            state.default_partition_fired = true;
-            tracing::info!(row_count, "DEFAULT-partition-occupied alert webhook fired");
-        }
+        Some(Notification::DefaultPartition(payload))
     }
 
     /// Send a DEFAULT-partition recovery webhook if we previously fired an
     /// alert (issue #605).
-    async fn maybe_resolve_default_partition(&self, ctx: &AlertContext, state: &mut AlertState) {
+    fn maybe_resolve_default_partition(
+        &self,
+        ctx: &AlertContext,
+        state: &AlertState,
+    ) -> Option<Notification> {
         if !state.default_partition_fired {
-            return;
+            return None;
         }
 
         let timestamp = Utc::now().to_rfc3339();
@@ -879,22 +934,7 @@ impl Alerter {
             text: message,
         };
 
-        let mut posted_any = false;
-        for (sink, url) in self.sinks.iter().zip(self.urls.iter()) {
-            let client = match &self.http {
-                Some(c) => c,
-                None => return,
-            };
-            if sink.post_default_partition(client, url, &payload).await {
-                posted_any = true;
-            }
-        }
-
-        if posted_any {
-            state.default_partition_fired = false;
-            state.default_partition_last_alert_at = None;
-            tracing::info!(network = %ctx.network, "DEFAULT-partition recovery webhook fired");
-        }
+        Some(Notification::DefaultPartitionCleared(payload))
     }
 }
 
@@ -957,7 +997,8 @@ mod tests {
     fn make_ctx(last_indexed: u64, chain_tip: u64, threshold: u64) -> AlertContext {
         AlertContext {
             last_ledger_indexed: last_indexed,
-            chain_tip_ledger: chain_tip,
+            chain_tip_ledger: Some(chain_tip),
+            chain_tip_age: Duration::ZERO,
             lag_threshold: threshold,
             network: "testnet".to_string(),
             rpc_all_degraded: false,
@@ -1167,6 +1208,33 @@ mod tests {
         alerter.evaluate(&ctx, &mut state).await;
 
         server.verify().await;
+    }
+
+    #[test]
+    fn unknown_chain_tip_neither_fires_nor_resolves_the_lag_alert() {
+        let alerter = make_alerter(Some("http://unused.invalid"), 200, 30);
+        let mut ctx = make_ctx(1_000, 0, 200);
+        ctx.chain_tip_ledger = None;
+        for alert_fired in [false, true] {
+            let state = AlertState {
+                alert_fired,
+                ..Default::default()
+            };
+            assert!(alerter.plan(&ctx, &state).is_empty());
+        }
+    }
+
+    #[test]
+    fn lag_alert_says_when_the_tip_is_estimated() {
+        let alerter = make_alerter(Some("http://unused.invalid"), 200, 30);
+        let mut ctx = make_ctx(1_000, 2_000, 200);
+        let text = |ctx: &AlertContext| match alerter.plan(ctx, &AlertState::default()).pop() {
+            Some(Notification::Lag(p)) => p.text,
+            other => panic!("expected a lag alert, got {other:?}"),
+        };
+        assert!(!text(&ctx).contains("estimated"));
+        ctx.chain_tip_age = Duration::from_secs(900);
+        assert!(text(&ctx).contains("the RPC last reported one 900s ago"));
     }
 
     // ── DEFAULT-partition-occupied alert (issue #605) ──────────────────────

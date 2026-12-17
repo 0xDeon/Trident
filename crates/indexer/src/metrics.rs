@@ -178,10 +178,24 @@ pub const RETAINED_FLOOR_LEDGERS_SKIPPED_TOTAL: &str =
 pub const PARTITION_MAINTENANCE_FAILURES_TOTAL: &str =
     "trident_indexer_partition_maintenance_failures_total";
 
+/// Address the metrics and health listeners bind for `port`.
+///
+/// Prefers `[::]`, which is dual-stack on Linux: Fly's private network (6PN)
+/// is IPv6-only, so an IPv4-only listener is unreachable at
+/// `trident-indexer.internal` (issue #778). Falls back to `0.0.0.0` on hosts
+/// with IPv6 disabled, where binding `[::]` fails.
+pub fn listen_addr(port: u16) -> SocketAddr {
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    match std::net::TcpListener::bind(v6) {
+        Ok(_) => (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+        Err(_) => (std::net::Ipv4Addr::UNSPECIFIED, port).into(),
+    }
+}
+
 /// Install the global Prometheus recorder and start serving `/metrics` on
 /// `port`. Must be called once, before the streamer starts recording.
 pub fn install(port: u16) -> Result<(), TridentError> {
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    let addr = listen_addr(port);
 
     PrometheusBuilder::new()
         .with_http_listener(addr)

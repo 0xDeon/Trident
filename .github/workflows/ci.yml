@@ -371,6 +371,7 @@ jobs:
         env:
           TRIDENT_TESTNET_API_URL: http://localhost:9999
           TRIDENT_MAINNET_API_URL: http://localhost:9999
+          TRIDENT_MAINNET_SOROBAN_RPC_URL: https://mainnet-rpc.invalid
           EXPLORER_API_KEY: ci-dummy-key
 
       # astro check has pre-existing failures in scripts/a11y-test.ts and
@@ -384,6 +385,7 @@ jobs:
         env:
           TRIDENT_TESTNET_API_URL: http://localhost:9999
           TRIDENT_MAINNET_API_URL: http://localhost:9999
+          TRIDENT_MAINNET_SOROBAN_RPC_URL: https://mainnet-rpc.invalid
           EXPLORER_API_KEY: ci-dummy-key
 
       - name: Verify the built server actually starts
@@ -391,6 +393,7 @@ jobs:
         env:
           TRIDENT_TESTNET_API_URL: https://api.testnet.trident.dev
           TRIDENT_MAINNET_API_URL: https://api.mainnet.trident.dev
+          TRIDENT_MAINNET_SOROBAN_RPC_URL: https://mainnet-rpc.invalid
           EXPLORER_API_KEY: ci-smoke-test-key
           PORT: 4321
         run: |
@@ -765,6 +768,13 @@ jobs:
       # itself. Shape check only — no registry calls (issue #371).
       - name: Check base image digests are well-formed
         run: bash scripts/check-image-digests.sh
+
+      # The gRPC API and indexer have no authentication of their own, so a
+      # public Fly service on either bypasses API keys entirely (issue #778).
+      - name: Check internal Fly apps declare no public ports
+        run: |
+          bash scripts/test-check-fly-internal-services.sh
+          python3 scripts/check-fly-internal-services.py
 
   # ---------------------------------------------------------------------------
   # Docs — TypeScript examples compile against the SDK, no broken links

@@ -27,6 +27,8 @@ runs:
     - name: Build
       shell: bash
       working-directory: explorer
+      env:
+        TRIDENT_MAINNET_SOROBAN_RPC_URL: https://mainnet-rpc.invalid
       run: npm run build
 
     - name: Start the built server

@@ -1,5 +1,3 @@
-use std::net::SocketAddr;
-
 use clap::{Parser, Subcommand};
 use opentelemetry_otlp::WithExportConfig;
 use sqlx::postgres::PgPoolOptions;
@@ -468,7 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Spawn health and readiness endpoints on HEALTH_PORT (default 8080, separate
     // from the Prometheus /metrics listener on METRICS_PORT) (#206).
-    let health_addr: SocketAddr = ([0, 0, 0, 0], cfg.health_port).into();
+    let health_addr = metrics::listen_addr(cfg.health_port);
     let health_db = db_pool.clone();
     let health_redis_url = cfg.redis_url.clone();
     let health_network = cfg.network.clone();

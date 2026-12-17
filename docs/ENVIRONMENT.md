@@ -118,7 +118,7 @@ guessing would silently derive wrong SAC contract ids.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `ALERT_WEBHOOK_URL` | Optional | empty (disabled) | Outbound webhook URL for lag/recovery alerts. |
-| `ALERT_LAG_THRESHOLD` | Optional | `200` (min `1`, max `1000000`) | Ledger lag that triggers an alert. |
+| `ALERT_LAG_THRESHOLD` | Optional | `200` (min `1`, max `1000000`) | Ledger lag that triggers an alert. Checked every 10s independently of polling; while the RPC is unreachable the chain tip is estimated at one ledger per 5s. |
 | `ALERT_COOLDOWN_MINUTES` | Optional | `30` (min `1`, max `10080`) | Minimum minutes between repeated alerts. |
 
 ## Rust gRPC API (`crates/api`)

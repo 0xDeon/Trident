@@ -494,6 +494,21 @@ ALTER TABLE contract_stats_rollup ADD CONSTRAINT contract_stats_rollup_pkey PRIM
 CREATE INDEX IF NOT EXISTS idx_contract_stats_rollup_network_count ON contract_stats_rollup USING btree (network, event_count DESC);
 
 -- ---------------------------------------------------------------------------
+-- contract_stats_rollup_state  (migration 0044)
+-- Per-network high-water mark and recount requests for contract_stats_rollup.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS contract_stats_rollup_state (
+    network text NOT NULL,
+    high_water_ledger bigint,
+    reconcile_requests bigint DEFAULT 0 NOT NULL,
+    reconcile_handled bigint DEFAULT 0 NOT NULL,
+    reconcile_started_at timestamp with time zone,
+    reconciled_at timestamp with time zone,
+    CONSTRAINT contract_stats_rollup_state_pkey PRIMARY KEY (network),
+    CONSTRAINT chk_contract_stats_rollup_state_network CHECK (network IN ('mainnet', 'testnet', 'futurenet', 'sandbox'))
+);
+
+-- ---------------------------------------------------------------------------
 -- contract_event_schemas  (migration 0021)
 -- Inferred per-event topic/value schemas.
 -- ---------------------------------------------------------------------------
