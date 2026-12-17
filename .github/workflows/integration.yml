@@ -351,7 +351,9 @@ jobs:
     if: needs.changes.outputs.contract_events == 'true'
     runs-on: ubuntu-latest
     env:
-      STELLAR_CLI_VERSION: "25.2.0"
+      # soroban-sdk 30 requires stellar CLI 30+ to build a contract; keep in
+      # step with the `contracts` job in ci.yml.
+      STELLAR_CLI_VERSION: "30.1.0"
       LOCAL_RPC_URL: http://localhost:8000/rpc
       LOCAL_NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
 
@@ -367,14 +369,6 @@ jobs:
           workspaces: contracts
           shared-key: contracts-wasm
 
-      - name: Build the reference token contract
-        working-directory: contracts
-        run: cargo build --release --target wasm32v1-none -p trident-reference-token
-
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats
-
       - name: Install the stellar CLI
         run: |
           set -euo pipefail
@@ -382,6 +376,16 @@ jobs:
             "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             | tar xz -C /usr/local/bin stellar
           stellar --version
+
+      # `stellar contract build` (not plain cargo) so soroban-sdk 30's
+      # version check passes and the contract spec is shaken.
+      - name: Build the reference token contract
+        working-directory: contracts
+        run: stellar contract build --package trident-reference-token
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Start local Soroban network
         run: |

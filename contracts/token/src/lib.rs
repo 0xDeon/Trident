@@ -8,7 +8,7 @@
 //! read the `Balance(Address)` key of any deployment of this contract.
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String, Symbol};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, String};
 
 #[derive(Clone)]
 #[contracttype]
@@ -100,6 +100,54 @@ fn require_non_negative(amount: i128) {
     }
 }
 
+// Events are declared with #[contractevent] because soroban-sdk 30 deprecates
+// `env.events().publish`. The prefix topic and data format of each one
+// reproduce exactly what the previous tuple-based `publish` call emitted, so
+// the on-chain event layout (and anything indexing it) is unchanged.
+
+/// Topics `["mint", admin, to]`, data: amount.
+#[contractevent(topics = ["mint"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Mint {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+
+/// Topics `["approve", from, spender]`, data: `[amount, expiration_ledger]`.
+#[contractevent(topics = ["approve"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Approve {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub spender: Address,
+    pub amount: i128,
+    pub expiration_ledger: u32,
+}
+
+/// Topics `["transfer", from, to]`, data: amount.
+#[contractevent(topics = ["transfer"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+
+/// Topics `["burn", from]`, data: amount.
+#[contractevent(topics = ["burn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Burn {
+    #[topic]
+    pub from: Address,
+    pub amount: i128,
+}
+
 #[contract]
 pub struct Token;
 
@@ -120,8 +168,12 @@ impl Token {
         require_non_negative(amount);
         let balance = read_balance(&env, to.clone());
         write_balance(&env, to.clone(), balance + amount);
-        env.events()
-            .publish((Symbol::new(&env, "mint"), read_admin(&env), to), amount);
+        Mint {
+            admin: read_admin(&env),
+            to,
+            amount,
+        }
+        .publish(&env);
     }
 
     pub fn set_admin(env: Env, new_admin: Address) {
@@ -141,10 +193,13 @@ impl Token {
         from.require_auth();
         require_non_negative(amount);
         write_allowance(&env, from.clone(), spender.clone(), amount, expiration_ledger);
-        env.events().publish(
-            (Symbol::new(&env, "approve"), from, spender),
-            (amount, expiration_ledger),
-        );
+        Approve {
+            from,
+            spender,
+            amount,
+            expiration_ledger,
+        }
+        .publish(&env);
     }
 
     pub fn balance(env: Env, id: Address) -> i128 {
@@ -161,8 +216,7 @@ impl Token {
         write_balance(&env, from.clone(), from_balance - amount);
         let to_balance = read_balance(&env, to.clone());
         write_balance(&env, to.clone(), to_balance + amount);
-        env.events()
-            .publish((Symbol::new(&env, "transfer"), from, to), amount);
+        Transfer { from, to, amount }.publish(&env);
     }
 
     pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
@@ -176,8 +230,7 @@ impl Token {
         write_balance(&env, from.clone(), from_balance - amount);
         let to_balance = read_balance(&env, to.clone());
         write_balance(&env, to.clone(), to_balance + amount);
-        env.events()
-            .publish((Symbol::new(&env, "transfer"), from, to), amount);
+        Transfer { from, to, amount }.publish(&env);
     }
 
     pub fn burn(env: Env, from: Address, amount: i128) {
@@ -188,7 +241,7 @@ impl Token {
             panic!("insufficient balance");
         }
         write_balance(&env, from.clone(), from_balance - amount);
-        env.events().publish((Symbol::new(&env, "burn"), from), amount);
+        Burn { from, amount }.publish(&env);
     }
 
     pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
@@ -200,7 +253,7 @@ impl Token {
             panic!("insufficient balance");
         }
         write_balance(&env, from.clone(), from_balance - amount);
-        env.events().publish((Symbol::new(&env, "burn"), from), amount);
+        Burn { from, amount }.publish(&env);
     }
 
     pub fn decimals(env: Env) -> u32 {

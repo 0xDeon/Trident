@@ -7,7 +7,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env,
 };
 
 #[derive(Clone)]
@@ -29,6 +29,28 @@ pub enum EscrowError {
     NotDeposited = 1,
     AlreadySettled = 2,
 }
+
+// Events are declared with #[contractevent] because soroban-sdk 30 deprecates
+// `env.events().publish`. The prefix topic and data format of each one
+// reproduce exactly what the previous tuple-based `publish` call emitted, so
+// the on-chain event layout (and anything indexing it) is unchanged.
+
+/// Topics `["deposited"]`, data: the escrowed amount.
+#[contractevent(topics = ["deposited"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Deposited {
+    pub amount: i128,
+}
+
+/// Topics `["released"]`, data: void.
+#[contractevent(topics = ["released"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Released {}
+
+/// Topics `["refunded"]`, data: void.
+#[contractevent(topics = ["refunded"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refunded {}
 
 #[contract]
 pub struct Escrow;
@@ -71,7 +93,7 @@ impl Escrow {
         );
 
         env.storage().instance().set(&DataKey::Deposited, &true);
-        env.events().publish((symbol_short!("deposited"),), amount);
+        Deposited { amount }.publish(&env);
     }
 
     /// Arbiter releases the escrowed funds to the beneficiary.
@@ -79,7 +101,7 @@ impl Escrow {
         let arbiter: Address = env.storage().instance().get(&DataKey::Arbiter).unwrap();
         arbiter.require_auth();
         Self::settle(&env, DataKey::Beneficiary)?;
-        env.events().publish((symbol_short!("released"),), ());
+        Released {}.publish(&env);
         Ok(())
     }
 
@@ -88,7 +110,7 @@ impl Escrow {
         let arbiter: Address = env.storage().instance().get(&DataKey::Arbiter).unwrap();
         arbiter.require_auth();
         Self::settle(&env, DataKey::Depositor)?;
-        env.events().publish((symbol_short!("refunded"),), ());
+        Refunded {}.publish(&env);
         Ok(())
     }
 
@@ -205,5 +227,69 @@ mod test {
 
         assert_eq!(token_client.balance(&depositor), 1_000);
         assert_eq!(token_client.balance(&beneficiary), 0);
+    }
+
+    // Expected events are built in the old `publish(topics, data)` tuple form,
+    // so the #[contractevent] migration cannot change the emitted layout.
+    #[test]
+    fn escrow_event_layout_is_unchanged() {
+        use soroban_sdk::{symbol_short, testutils::Events as _, vec, IntoVal};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let depositor = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        let arbiter = Address::generate(&env);
+        let token = deploy_funded_token(&env, &depositor, 1_000);
+
+        let contract_id = env.register(Escrow, ());
+        let client = EscrowClient::new(&env, &contract_id);
+        client.initialize(&depositor, &beneficiary, &arbiter, &token, &1_000);
+
+        client.deposit();
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id),
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (symbol_short!("deposited"),).into_val(&env),
+                    1_000_i128.into_val(&env),
+                ),
+            ]
+        );
+
+        client.release();
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id),
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (symbol_short!("released"),).into_val(&env),
+                    ().into_val(&env),
+                ),
+            ]
+        );
+
+        // A second escrow exercises the refund path.
+        let token = deploy_funded_token(&env, &depositor, 500);
+        let refund_id = env.register(Escrow, ());
+        let refund_client = EscrowClient::new(&env, &refund_id);
+        refund_client.initialize(&depositor, &beneficiary, &arbiter, &token, &500);
+        refund_client.deposit();
+        refund_client.refund();
+        assert_eq!(
+            env.events().all().filter_by_contract(&refund_id),
+            vec![
+                &env,
+                (
+                    refund_id.clone(),
+                    (symbol_short!("refunded"),).into_val(&env),
+                    ().into_val(&env),
+                ),
+            ]
+        );
     }
 }
