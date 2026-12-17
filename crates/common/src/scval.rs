@@ -532,6 +532,49 @@ mod tests {
         }
     }
 
+    /// Pins the exact text of every address form to the SEP-23 vectors, so a
+    /// `stellar-strkey` upgrade (e.g. the one that moved us off the unsound
+    /// `heapless` 0.8) cannot silently change stored or returned addresses.
+    #[test]
+    fn scaddress_strkeys_match_sep23_vectors() {
+        let key: [u8; 32] =
+            hex::decode("3f0c34bf93ad0d9971d04ccc90f705511c838aad9734a4a2fb0d7a03fc7fe89a")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
+
+        let cases = [
+            (
+                ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key)))),
+                "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ",
+            ),
+            (
+                ScAddress::Contract(ContractId(Hash(key))),
+                "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            ),
+            (
+                ScAddress::MuxedAccount(MuxedEd25519Account {
+                    id: 9_223_372_036_854_775_808,
+                    ed25519: Uint256(key),
+                }),
+                "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAAAJLK",
+            ),
+            (
+                ScAddress::ClaimableBalance(ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(
+                    key,
+                ))),
+                "BAAD6DBUX6J22DMZOHIEZTEQ64CVCHEDRKWZONFEUL5Q26QD7R76RGR4TU",
+            ),
+            (
+                ScAddress::LiquidityPool(PoolId(Hash(key))),
+                "LA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUPJN",
+            ),
+        ];
+        for (addr, expected) in cases {
+            assert_eq!(scaddress_to_string(&addr), expected);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Hostile input (issue #507). Deterministic boundary cases; the
     // randomized battery lives in the indexer's parser::tests so it rides
