@@ -40,9 +40,17 @@ npm run lint       # type-check with astro check
 | `EXPLORER_TESTNET_API_KEY` | Yes | Internal API key for the testnet Trident API (free tier, created at deploy time) |
 | `EXPLORER_MAINNET_API_KEY` | Yes | Internal API key for the mainnet Trident API (free tier, created at deploy time) |
 | `TRIDENT_TESTNET_SOROBAN_RPC_URL` | No | Soroban RPC used to probe contracts on-chain (testnet default: `https://soroban-testnet.stellar.org`) |
-| `TRIDENT_MAINNET_SOROBAN_RPC_URL` | No | Soroban RPC used to probe contracts on-chain (mainnet default: `https://mainnet.sorobanrpc.com`) |
+| `TRIDENT_MAINNET_SOROBAN_RPC_URL` | Yes | Soroban RPC used to probe contracts on-chain. No default: `npm run build` fails if it is missing. See [Mainnet RPC provider](#mainnet-rpc-provider) |
 
 Trident API keys are scoped to a single network (`api_keys.network`), so the explorer needs one key per network — a testnet key cannot read mainnet data. `EXPLORER_TESTNET_API_KEY` and `EXPLORER_MAINNET_API_KEY` are used server-side only and are never sent to the browser; both are required and the server fails to start in production if either is missing.
+
+## Mainnet RPC provider
+
+SDF does not run a public mainnet Soroban RPC, so someone has to choose one. The explorer uses **the same provider as the mainnet indexer** (its primary `STELLAR_RPC_URL`), so there is one agreement and one SLA to track, and "not indexed yet" is judged against the same view of the chain the indexer sees. How to pick it, hosted or self-hosted, is covered in [docs/deployment.md](../docs/deployment.md#testnet-vs-mainnet-configuration).
+
+- Issue the explorer its own API key where the provider supports it, so visitor traffic cannot use up the indexer's quota.
+- The URL is inlined into the **server** bundle at build time and never sent to the browser. Treat the build output as secret if the URL contains a key, and rebuild after rotating it.
+- Do not use community endpoints such as `mainnet.sorobanrpc.com` in production: they come with no SLA or agreement.
 
 ## Result states
 

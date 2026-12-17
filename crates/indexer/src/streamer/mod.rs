@@ -30,7 +30,10 @@ use tracing::Instrument;
 use trident_common::{Severity, TridentError};
 
 use crate::{
-    alerting::{AlertContext, Alerter},
+    alerting::{
+        monitor::{AlertMonitor, IngestProgress, EVALUATION_INTERVAL},
+        Alerter,
+    },
     config::Config,
     db, metrics,
     parser::Parser,
@@ -85,7 +88,11 @@ pub struct Streamer {
     /// Counts poll cycles so we know when to refresh the filter.
     poll_count: u32,
     /// Outbound webhook alerter (issue #75). No-op when URL is not configured.
-    alerter: Alerter,
+    /// Evaluated by its own task, not by the poll loop (issue #786).
+    alerter: Arc<Alerter>,
+    alert_interval: Duration,
+    /// Cursor and chain tip as last seen here, read by the alert monitor.
+    progress: Arc<IngestProgress>,
     /// Chain tip ledger from the most recent RPC response (issue #75).
     last_chain_tip: u64,
     /// Adaptive poll-interval controller driven by chain-tip lag (issue #198).
@@ -202,7 +209,9 @@ impl Streamer {
             contract_filter,
             filter_plan,
             poll_count: 0,
-            alerter,
+            alerter: Arc::new(alerter),
+            alert_interval: EVALUATION_INTERVAL,
+            progress: Arc::new(IngestProgress::default()),
             last_chain_tip: 0,
             adaptive_poll,
             token_contracts: Arc::new(std::sync::RwLock::new(HashSet::new())),
@@ -412,6 +421,26 @@ impl Streamer {
         );
         let spec_sync_handle = tokio::spawn(spec_sync.run(shutdown.clone()));
 
+        // Alerting (issues #75, #786) is its own task too: it must keep
+        // evaluating when polls fail or the breaker skips them, and a hung
+        // webhook endpoint must not delay ingestion. The guard stops it on
+        // every exit from this function, including fatal errors.
+        self.progress.record_cursor(cursor);
+        let alert_shutdown = shutdown.child_token();
+        let _stop_alerts = alert_shutdown.clone().drop_guard();
+        if self.alerter.is_enabled() {
+            let monitor = AlertMonitor::new(
+                self.db.clone(),
+                Arc::clone(&self.alerter),
+                Arc::clone(&self.rpc),
+                Arc::clone(&self.progress),
+                self.config.network.clone(),
+                self.config.alert_lag_threshold,
+                self.alert_interval,
+            );
+            tokio::spawn(monitor.run(alert_shutdown));
+        }
+
         loop {
             // Check for shutdown before starting a new poll so we never begin
             // a batch we can't finish atomically.
@@ -541,6 +570,10 @@ impl Streamer {
                     self.rpc_breaker.consecutive_failures(),
                 );
             }
+
+            // Covers every way a cycle can move the cursor, including a reorg
+            // rewind and the retained-floor jump above.
+            self.progress.record_cursor(cursor);
 
             // Derive the next poll interval from the current chain-tip lag:
             // poll fast while behind, back off once caught up (issue #198).
@@ -734,6 +767,8 @@ impl Streamer {
             }
         };
 
+        self.progress.record_tip(latest_ledger);
+
         let mut reorg_start: Option<u64> = None;
 
         // Condition 1: Chain tip regressed behind current cursor
@@ -916,6 +951,7 @@ impl Streamer {
 
             metrics::set_ledger_lag(page.latest_ledger.saturating_sub(*cursor) as i64);
             self.last_chain_tip = page.latest_ledger;
+            self.progress.record_tip(page.latest_ledger);
 
             if page.events.is_empty() {
                 break;
@@ -1298,6 +1334,7 @@ impl Streamer {
 
             if let Some(seq) = next_cursor {
                 *cursor = seq;
+                self.progress.record_cursor(seq);
             }
 
             // Resolve + cache SEP-41 token metadata for any contract seen in
@@ -1384,47 +1421,6 @@ impl Streamer {
         .await
         {
             tracing::warn!(error = %e, "Failed to update health stats");
-        }
-
-        // Alerting (issue #75) — best-effort, never aborts the poll cycle.
-        if self.alerter.is_enabled() {
-            match db::get_alert_state(&self.db, &self.config.network).await {
-                Ok(mut alert_state) => {
-                    // issue #605: checked on the same cadence as lag/RPC-degraded.
-                    // A query failure (other than the view being absent, which
-                    // default_partition_row_count itself already turns into
-                    // Ok(None)) must not abort alerting for the checks above —
-                    // logged and treated as "no signal this cycle".
-                    let default_partition_row_count =
-                        match db::default_partition_row_count(&self.db).await {
-                            Ok(count) => count,
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "Failed to read soroban_events_default row count"
-                                );
-                                None
-                            }
-                        };
-                    let ctx = AlertContext {
-                        last_ledger_indexed: *cursor,
-                        chain_tip_ledger: self.last_chain_tip,
-                        lag_threshold: self.config.alert_lag_threshold,
-                        network: self.config.network.clone(),
-                        rpc_all_degraded: self.rpc.health_scorer().all_degraded(),
-                        default_partition_row_count,
-                    };
-                    self.alerter.evaluate(&ctx, &mut alert_state).await;
-                    if let Err(e) =
-                        db::set_alert_state(&self.db, &self.config.network, &alert_state).await
-                    {
-                        tracing::warn!(error = %e, "Failed to persist alert state");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to read alert state");
-                }
-            }
         }
 
         Ok(total)
@@ -2286,6 +2282,143 @@ mod tests {
         );
     }
 
+    /// Runs `s` until `until` returns true (or 20s pass), then shuts it down.
+    async fn run_until<F, Fut>(mut s: Streamer, mut until: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let handle = tokio::spawn(async move { s.run(stop).await });
+        let mut met = false;
+        for _ in 0..200 {
+            if until().await {
+                met = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+        met
+    }
+
+    async fn request_count(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().len()
+    }
+
+    /// Issue #786: polls that never succeed must not silence the lag alert.
+    /// The RPC is down from the start, so the tip can only be estimated from
+    /// the last successful poll, an hour (~720 ledgers) ago.
+    #[tokio::test]
+    async fn lag_alert_fires_while_the_rpc_is_unreachable() {
+        let (db_url, redis_url) = require_services!();
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&rpc)
+            .await;
+        let webhook = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"alert": "indexer_lag", "last_indexed_ledger": 5_000}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&webhook)
+            .await;
+
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        reset_db(&pool).await;
+        sqlx::query(
+            "UPDATE system_state SET value = '5000', last_poll_at = NOW() - INTERVAL '1 hour', \
+             alert_fired = FALSE, last_alert_at = NULL WHERE key = 'latest_ledger_cursor:testnet'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let config = Config {
+            alert_webhook_url: Some(webhook.uri()),
+            // Open the breaker after one failure: the old code skipped alert
+            // evaluation entirely from that point on.
+            rpc_breaker_failure_threshold: 1,
+            ..test_config(&db_url, &redis_url, rpc.uri())
+        };
+        let mut s = Streamer::new(config, pool.clone()).await.unwrap();
+        s.alert_interval = Duration::from_millis(100);
+
+        let fired = run_until(s, || async {
+            db::get_alert_state(&pool, "testnet")
+                .await
+                .unwrap()
+                .alert_fired
+        })
+        .await;
+        reset_db(&pool).await;
+        assert!(fired, "lag alert must fire and persist with the RPC down");
+    }
+
+    /// Issue #786: a webhook endpoint that never answers must not slow polls.
+    #[tokio::test]
+    async fn hung_alert_endpoint_does_not_change_poll_cadence() {
+        let (db_url, redis_url) = require_services!();
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(rpc_ok(events_page(100_000, 0)))
+            .mount(&rpc)
+            .await;
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_url = format!("http://{}", listener.local_addr().unwrap());
+        let (hung_tx, mut hung_rx) = tokio::sync::mpsc::unbounded_channel();
+        let webhook = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hung_tx.send(socket).ok();
+            }
+        });
+
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        reset_db(&pool).await;
+        // An alert fired by another test would suppress this one by cooldown.
+        sqlx::query("UPDATE system_state SET alert_fired = FALSE, last_alert_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let config = Config {
+            alert_webhook_url: Some(webhook_url),
+            ..test_config(&db_url, &redis_url, rpc.uri())
+        };
+        let mut s = Streamer::new(config, pool.clone()).await.unwrap();
+        s.alert_interval = Duration::from_millis(100);
+
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let streamer = tokio::spawn(async move { s.run(stop).await });
+
+        // Once a webhook is hanging, time ten more RPC calls. Inline delivery
+        // would block the loop for at least WEBHOOK_TIMEOUT_SECS (5s).
+        let _hanging = tokio::time::timeout(Duration::from_secs(10), hung_rx.recv())
+            .await
+            .expect("the lag alert must be attempted");
+        let from = request_count(&rpc).await;
+        let polled = tokio::time::timeout(Duration::from_secs(4), async {
+            while request_count(&rpc).await < from + 10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        shutdown.cancel();
+        streamer.await.unwrap().unwrap();
+        webhook.abort();
+        reset_db(&pool).await;
+        assert!(
+            polled.is_ok(),
+            "polling stalled while the webhook was hanging"
+        );
+    }
+
     /// scan_and_enqueue_gaps must enqueue a backfill_jobs row for a hole in
     /// ledger_metadata, and a later run — once the hole is filled — must
     /// close that job rather than leaving it pending forever (issue #216).
@@ -2866,6 +2999,7 @@ mod tests {
                 batch_size: 100,
                 backlog_alert_threshold: 1_000,
                 stream_maxlen: 10_000,
+                network: "testnet".to_string(),
             },
         );
         let published = relay.publish_pending().await.unwrap();

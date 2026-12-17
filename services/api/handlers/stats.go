@@ -879,48 +879,6 @@ func queryContractStatsFromRollup(ctx context.Context, db DBPool, params *valida
 	return stats, populated, nil
 }
 
-// contractStatsRollupRefreshSQL recomputes contract_stats_rollup in full from
-// soroban_events (issue #257). Run periodically rather than incrementally on
-// ingest, so the rollup stays independent of the Rust indexer's write path —
-// see the ticker started in main.go and the freshness note in
-// database/migrations/0019_contract_stats_rollup.sql.
-const contractStatsRollupRefreshSQL = `
-	INSERT INTO contract_stats_rollup (
-		contract_id, network, event_count, contract_event_count, system_event_count,
-		diagnostic_event_count, first_seen_ledger, last_seen_ledger, last_seen_at, refreshed_at
-	)
-	SELECT
-		contract_id,
-		network,
-		COUNT(*),
-		COUNT(*) FILTER (WHERE event_type = 'contract'),
-		COUNT(*) FILTER (WHERE event_type = 'system'),
-		COUNT(*) FILTER (WHERE event_type = 'diagnostic'),
-		MIN(ledger_sequence),
-		MAX(ledger_sequence),
-		MAX(ledger_timestamp),
-		NOW()
-	FROM soroban_events
-	GROUP BY contract_id, network
-	ON CONFLICT (contract_id, network) DO UPDATE SET
-		event_count            = EXCLUDED.event_count,
-		contract_event_count   = EXCLUDED.contract_event_count,
-		system_event_count     = EXCLUDED.system_event_count,
-		diagnostic_event_count = EXCLUDED.diagnostic_event_count,
-		first_seen_ledger      = EXCLUDED.first_seen_ledger,
-		last_seen_ledger       = EXCLUDED.last_seen_ledger,
-		last_seen_at           = EXCLUDED.last_seen_at,
-		refreshed_at           = EXCLUDED.refreshed_at
-`
-
-// RefreshContractStatsRollup recomputes contract_stats_rollup from
-// soroban_events (issue #257). Exported so main.go's periodic ticker and
-// tests can both call it.
-func RefreshContractStatsRollup(ctx context.Context, db SchemaRegistryDB) error {
-	_, err := db.Exec(ctx, contractStatsRollupRefreshSQL)
-	return err
-}
-
 // getLatestIndexedLedger queries the database for the highest indexed ledger
 // sequence for the given network. Ledger sequences are not comparable across
 // networks, so this must scope by network like every other query in this

@@ -31,7 +31,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 )
 
-// How often contract_stats_rollup is recomputed from soroban_events (issue
+// How often contract_stats_rollup picks up newly indexed ledgers (issue
 // #257). Matches the Redis response cache TTL in handlers.ContractsStats, so
 // a rollup-backed response is never staler than the cache would already
 // allow it to be.
@@ -616,39 +616,22 @@ func envIntBounded(key string, def, min, max int) int {
 	return n
 }
 
-// runContractStatsRollupRefresh recomputes contract_stats_rollup on a fixed
-// interval until ctx is cancelled (issue #257). Runs once immediately so the
-// rollup is populated shortly after startup rather than only after the first
-// tick.
+// runContractStatsRollupRefresh advances contract_stats_rollup on a fixed
+// interval until ctx is cancelled (issues #257, #791). Every replica runs the
+// loop; RefreshContractStatsRollup lets only one of them do the work.
 func runContractStatsRollupRefresh(ctx context.Context, pool *pgxpool.Pool) {
-	refresh := func() {
-		refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := handlers.RefreshContractStatsRollup(refreshCtx, pool); err != nil {
-			slog.Warn("contract stats rollup refresh failed", "err", err)
-		}
-	}
-
-	// Delay first run, and use advisory lock (issue #731)
-	time.Sleep(60 * time.Second)
-	var locked bool
-	if err := pool.QueryRow(ctx, "SELECT pg_try_advisory_lock(123456789, 101)").Scan(&locked); err == nil && locked {
-		refresh()
-		_, _ = pool.Exec(ctx, "SELECT pg_advisory_unlock(123456789, 101)")
-	}
-
 	ticker := time.NewTicker(contractStatsRollupRefreshInterval)
 	defer ticker.Stop()
 	for {
+		// Waiting first keeps a crash-looping replica from refreshing on every
+		// restart (issue #731).
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			var locked bool
-			if err := pool.QueryRow(ctx, "SELECT pg_try_advisory_lock(123456789, 101)").Scan(&locked); err == nil && locked {
-				refresh()
-				_, _ = pool.Exec(ctx, "SELECT pg_advisory_unlock(123456789, 101)")
-			}
+		}
+		if err := handlers.RefreshContractStatsRollup(ctx, pool); err != nil && ctx.Err() == nil {
+			slog.Warn("contract stats rollup refresh failed", "err", err)
 		}
 	}
 }
@@ -749,17 +732,27 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 				if t.days <= 0 {
 					continue
 				}
+				var deleted int64
 				for {
 					tag, err := pool.Exec(cleanupCtx, t.query, fmt.Sprintf("%d", t.days))
 					if err != nil {
 						slog.Warn("retention: cleanup failed", "table", t.name, "err", err)
 						break
 					}
+					deleted += tag.RowsAffected()
 					if tag.RowsAffected() > 0 {
 						metrics.RetentionRowsDeletedTotal.WithLabelValues(t.name).Add(float64(tag.RowsAffected()))
 					}
 					if tag.RowsAffected() == 0 {
 						break
+					}
+				}
+				// The rollup still counts the rows just deleted (issue #791).
+				// ctx, not cleanupCtx: a run that hit its deadline has deleted
+				// rows too.
+				if t.name == "soroban_events" && deleted > 0 {
+					if err := handlers.RequestContractStatsReconcile(ctx, pool); err != nil {
+						slog.Warn("retention: could not request contract stats reconcile", "err", err)
 					}
 				}
 			}

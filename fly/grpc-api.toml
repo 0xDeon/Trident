@@ -8,9 +8,12 @@ primary_region = "iad"
 [env]
   LOG_LEVEL = "info"
   # trident-api (Rust) fails collect_required("GRPC_ADDR") at startup and
-  # crash-loops if this is unset (crates/api/src/config.rs). Must match
-  # [[services]] internal_port below.
-  GRPC_ADDR = "0.0.0.0:50051"
+  # crash-loops if this is unset (crates/api/src/config.rs). The port must match
+  # [checks.grpc] below. Bind [::], not 0.0.0.0: `.internal` names resolve to
+  # IPv6 (6PN) addresses only, so an IPv4-only listener is unreachable from
+  # trident-api now that no public service fronts it (issue #778). [::] is
+  # dual-stack on Linux, so IPv4 health checks keep working.
+  GRPC_ADDR = "[::]:50051"
 
 # Secrets are sourced exclusively from Fly's encrypted secrets store
 # (set via: fly secrets set -a trident-grpc-api KEY=value), never from [env].
@@ -18,16 +21,18 @@ primary_region = "iad"
 # REDIS_URL (crates/api/src/main.rs calls .expect("REDIS_URL is required")
 # and panics on startup if unset)
 
-[[services]]
-  protocol = "tcp"
-  internal_port = 50051
-
-  [[services.ports]]
-    port = 50051
-
-  [[services.tcp_checks]]
-    interval = "15s"
-    timeout  = "2s"
+# Internal only (issue #778): the gRPC API is plaintext, unauthenticated and
+# not rate limited, so it must never be published. Do not add [[services]] or
+# [http_service] here — either one makes Fly's edge proxy listen publicly.
+# trident-api reaches it over 6PN at trident-grpc-api.internal:50051, and the
+# top-level [checks] section health-checks it without exposing the port.
+# Enforced by scripts/check-fly-internal-services.py in CI.
+[checks]
+  [checks.grpc]
+    type         = "tcp"
+    port         = 50051
+    interval     = "15s"
+    timeout      = "2s"
     grace_period = "10s"
 
 [[vm]]
